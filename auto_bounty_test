@@ -1,0 +1,795 @@
+--[[
+    M1 RANGE HUB — AUTO BOUNTY + BOUNTY SCANNER + ANTI-STUN + SAFE MODE
+    ═══════════════════════════════════════════════════════════
+    ✅ Made by hamid ☪️
+    ═══════════════════════════════════════════════════════════
+    • 🌀 Diagonal Void Vector
+    • 🍎 Fruit M1 (5 hits)
+    • ⚔️ Melee Fast Attack + Melee Lock
+    • 🔍 Bounty Server Scanner
+    • 🚀 Auto-Hop to Highest Bounty Server
+    • 🛸 Tween TP (No Insta)
+    • 👥 Player List (click = Tween TP)
+    • 🛡️ Anti Stun
+    • 💚 Safe Mode (HP ≤ 30% → fly up → heal → resume)
+    • 🧠 Auto Bounty Loop (kill all → fly up → wait 60s → hop)
+--]]
+
+-- ═══════════════════════════════════════════════════════════
+-- SERVICES
+-- ═══════════════════════════════════════════════════════════
+local Players              = game:GetService("Players")
+local RunService           = game:GetService("RunService")
+local TweenService         = game:GetService("TweenService")
+local UserInputService     = game:GetService("UserInputService")
+local ReplicatedStorage    = game:GetService("ReplicatedStorage")
+local TeleportService      = game:GetService("TeleportService")
+local StarterGui           = game:GetService("StarterGui")
+local HttpService          = game:GetService("HttpService")
+local VirtualInputManager  = game:GetService("VirtualInputManager")
+local CollectionService    = game:GetService("CollectionService")
+local Workspace            = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui")
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
+local CommF   = Remotes and Remotes:WaitForChild("CommF_", 15)
+local CommE   = Remotes and Remotes:WaitForChild("CommE", 15)
+
+local SESSION = tick()
+local function isCurrentSession() return getgenv().AB_Session == SESSION end
+getgenv().AB_Session = SESSION
+
+local function Notify(text, isGood)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = "Auto Bounty",
+            Text = tostring(text or ""),
+            Duration = 3,
+        })
+    end)
+    print(string.format("[AB] %s: %s", isGood and "+" or "-", tostring(text)))
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- SETTINGS
+-- ═══════════════════════════════════════════════════════════
+local Settings = {
+    Team            = "Marines",
+
+    MinLevel        = 100,
+    MinBounty       = 1000000,
+    MaxDist         = 5000,
+    TeamCheck       = true,
+    SafeZoneCheck   = true,
+
+    FarSpeed        = 185,
+    NearSpeed       = 250,
+
+    -- ⚡ Fast Attacks
+    FruitM1Enabled  = true,
+    FruitM1Interval = 0.15,
+    MeleeEnabled    = true,
+    MeleeInterval   = 0.1,
+
+    -- 🌀 Diagonal Void Vector
+    VoidVector      = Vector3.new(-1e38, -1e38, -1e38),
+
+    -- 🔒 Melee Lock
+    MeleeLock       = true,
+
+    -- 🎯 Tween
+    TweenSpeed      = 185,
+
+    -- 🛡️ Safe Hop + Bounty Scan
+    FlyUpHeight     = 30000,
+    CombatWaitMax   = 20,
+    HopMinPlayers   = 1,
+    HopMaxPlayers   = 12,
+    HopMaxAttempts  = 6,
+    HopCheckDelay   = 4,
+    NoTargetTimeout = 15,
+    WaitBeforeHop   = 60,
+    BountyScanPages = 30,
+    BountyTopN      = 5,
+
+    -- 🛡️ Anti Stun
+    AntiStun        = true,
+
+    -- 💚 Safe Mode
+    SafeModeEnabled = true,
+    SafeModeHPThreshold = 0.30,   -- HP ≤ 30% → safe mode
+    SafeModeRecoverHP   = 0.90,   -- HP ≥ 90% → resume
+    SafeModeWaitMax     = 60,     -- max seconds in safe mode
+    SafeModeFlyHeight   = 30000,
+
+    -- Skills
+    AutoBuso        = true,
+    AutoV4          = true,
+    AutoInstinct    = true,
+    AutoPvPOnDeath  = true,
+}
+
+getgenv().AB_Settings = Settings
+
+-- ═══════════════════════════════════════════════════════════
+-- STATE
+-- ═══════════════════════════════════════════════════════════
+local STATE = {
+    Running          = false,
+    Target           = nil,
+    ManualTarget     = nil,
+    TweenObj         = nil,
+    PartTele         = nil,
+    PartTeleConn     = nil,
+    NoclipConn       = nil,
+    LastTargetAt     = 0,
+    ReachedTarget    = false,
+    Killed           = {},
+    KillCount        = 0,
+    Earned           = 0,
+    StartBounty      = 0,
+    MeleeLockConn    = nil,
+    LastMeleeSwap    = 0,
+    FruitThread      = nil,
+    MeleeThread      = nil,
+    NoTargetSince    = nil,
+    FlyingUp         = false,
+    WaitingToHop     = false,
+    HopCooldown      = 0,
+    SafeModeActive   = false,
+    SafeModeSince    = 0,
+    AntiStunConns    = {},
+}
+
+-- ═══════════════════════════════════════════════════════════
+-- AUTO SELECT TEAM
+-- ═══════════════════════════════════════════════════════════
+local function getCurrentTeam()
+    if LocalPlayer.Team and LocalPlayer.Team.Name ~= "" then
+        return LocalPlayer.Team.Name
+    end
+    local d = LocalPlayer:FindFirstChild("Data")
+    local tv = d and d:FindFirstChild("Team")
+    if tv and tostring(tv.Value) ~= "" then return tostring(tv.Value) end
+    return nil
+end
+
+local function ensureTeam()
+    local cur = getCurrentTeam()
+    if cur and cur ~= "" then return end
+    pcall(function()
+        ReplicatedStorage.Remotes.CommF_:InvokeServer("SetTeam", Settings.Team)
+    end)
+end
+
+task.spawn(function()
+    while task.wait(5) do pcall(ensureTeam) end
+end)
+
+LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(2)
+    pcall(ensureTeam)
+end)
+
+-- ═══════════════════════════════════════════════════════════
+-- UTILITIES
+-- ═══════════════════════════════════════════════════════════
+local function getPlayerBounty(p)
+    if not p then return 0 end
+    local ls = p:FindFirstChild("leaderstats")
+    if not ls then return 0 end
+    local b = ls:FindFirstChild("Bounty/Honor") or ls:FindFirstChild("Bounty") or ls:FindFirstChild("Honor")
+    return b and tonumber(b.Value) or 0
+end
+
+local function getPlayerLevel(p)
+    if not p then return 0 end
+    local lvl = 0
+    local d = p:FindFirstChild("Data")
+    if d and d:FindFirstChild("Level") then lvl = tonumber(d.Level.Value) or 0 end
+    if lvl <= 0 then
+        local ls = p:FindFirstChild("leaderstats")
+        if ls then
+            local l = ls:FindFirstChild("Level") or ls:FindFirstChild("Lvl")
+            if l then lvl = tonumber(l.Value) or 0 end
+        end
+    end
+    return lvl
+end
+
+local function isAlly(player)
+    if not player or player == LocalPlayer then return false end
+    local ok, isA = pcall(function()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local main = pg and pg:FindFirstChild("Main")
+        local allies = main and main:FindFirstChild("Allies")
+        local container = allies and allies:FindFirstChild("Container")
+        local list = container and container:FindFirstChild("Allies")
+        local scroll = list and list:FindFirstChild("ScrollingFrame")
+        if scroll and scroll:FindFirstChild(player.Name, true) then return true end
+        return false
+    end)
+    return ok and isA == true
+end
+
+local function isEnemy(player)
+    if not player or player == LocalPlayer then return false end
+    if isAlly(player) then return false end
+    local myTeam, tTeam = LocalPlayer.Team, player.Team
+    if myTeam and tTeam and myTeam.Name == "Marines" and tTeam.Name == "Marines" then
+        return false
+    end
+    return true
+end
+
+local function inSafeZone(p)
+    if not p then return false end
+    local ok, inZone = pcall(function()
+        local char = p.Character
+        if not char then return false end
+        if char:FindFirstChildOfClass("ForceField") then return true end
+        for _, attr in ipairs({"SafeZone", "InSafeZone", "SafeZoneShield"}) do
+            if char:GetAttribute(attr) == true then return true end
+            if p:GetAttribute(attr) == true then return true end
+        end
+        return false
+    end)
+    return ok and inZone == true
+end
+
+local function hasPvPEnabled(p)
+    if not p then return false end
+    local ok, on = pcall(function()
+        if p:GetAttribute("PvpDisabled") == true then return false end
+        local char = p.Character
+        if char and char:GetAttribute("PvpDisabled") == true then return false end
+        return true
+    end)
+    return ok and on == true
+end
+
+local function isTargetValid(p, maxDist)
+    if not p or p == LocalPlayer or not p.Character then return false end
+    local lvl = getPlayerLevel(p)
+    local bounty = getPlayerBounty(p)
+    if not (lvl >= Settings.MinLevel or bounty >= Settings.MinBounty) then return false end
+    local char = p.Character
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hum or hum.Health <= 0 or not hrp then return false end
+    if Settings.SafeZoneCheck then
+        if inSafeZone(p) then return false end
+        if not hasPvPEnabled(p) then return false end
+    end
+    if Settings.TeamCheck and not isEnemy(p) then return false end
+    local myChar = LocalPlayer.Character
+    local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not myHrp then return false end
+    local dist = (hrp.Position - myHrp.Position).Magnitude
+    if dist > (maxDist or Settings.MaxDist) then return false end
+    return true, dist, char, hrp
+end
+
+local function allPlayersKilled()
+    local totalEnemies = 0
+    local killedOrInvalid = 0
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and isEnemy(p) then
+            totalEnemies = totalEnemies + 1
+            if STATE.Killed[p] or not isTargetValid(p, Settings.MaxDist) then
+                killedOrInvalid = killedOrInvalid + 1
+            end
+        end
+    end
+    if totalEnemies == 0 then return true end
+    return killedOrInvalid >= totalEnemies
+end
+
+local function inCombat()
+    local ok, result = pcall(function()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local main = pg and pg:FindFirstChild("Main")
+        local bList = main and main:FindFirstChild("BottomHUDList")
+        local ic = bList and bList:FindFirstChild("InCombat")
+        if ic and ic.Visible then
+            local text = string.lower(ic.Text or "")
+            if string.find(text, "risk") or string.find(text, "combat") then
+                return true
+            end
+        end
+        return false
+    end)
+    return ok and result == true
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- 🛡️ ANTI STUN (from VictimHub)
+-- ═══════════════════════════════════════════════════════════
+local function clearStunConns()
+    for _, c in ipairs(STATE.AntiStunConns) do
+        pcall(function() c:Disconnect() end)
+    end
+    STATE.AntiStunConns = {}
+end
+
+local function applyAntiStunToCharacter(character)
+    if not character then return end
+    if not Settings.AntiStun then return end
+
+    -- Disable stun-related states
+    local hum = character:FindFirstChildOfClass("Humanoid")
+    if hum then
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Stunned, false) end)
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false) end)
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false) end)
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.PlatformStanding, false) end)
+    end
+
+    -- Watch HRP children for stun BodyMovers
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    if hrp then
+        local conn = hrp.ChildAdded:Connect(function(child)
+            if not Settings.AntiStun or not STATE.Running then return end
+            if child:IsA("BodyVelocity") or child:IsA("BodyGyro") or child:IsA("BodyPosition") or child:IsA("BodyAngularVelocity") then
+                local nm = string.lower(child.Name)
+                if (string.find(nm, "stun") or string.find(nm, "freeze") or
+                    string.find(nm, "ragdoll") or string.find(nm, "knockback") or
+                    string.find(nm, "root")) and
+                   child.Name ~= "FlyVelocity" and child.Name ~= "FlyGyro" and child.Name ~= "FarmVelocity" then
+                    pcall(function() child:Destroy() end)
+                end
+            end
+        end)
+        table.insert(STATE.AntiStunConns, conn)
+    end
+
+    -- Keep AntiMover folder alive
+    if not character:FindFirstChild("AntiMover") then
+        local f = Instance.new("Folder")
+        f.Name = "AntiMover"
+        f.Parent = character
+    end
+    local conn2 = character.ChildRemoved:Connect(function(child)
+        if not Settings.AntiStun or not STATE.Running then return end
+        if child:IsA("Folder") and child.Name == "AntiMover" and character.Parent then
+            local f = Instance.new("Folder")
+            f.Name = "AntiMover"
+            f.Parent = character
+        end
+    end)
+    table.insert(STATE.AntiStunConns, conn2)
+end
+
+local function startAntiStunLoop()
+    clearStunConns()
+
+    local char = LocalPlayer.Character
+    if char then applyAntiStunToCharacter(char) end
+
+    local c1 = LocalPlayer.CharacterAdded:Connect(function(newChar)
+        task.wait(1)
+        if STATE.Running and Settings.AntiStun then
+            applyAntiStunToCharacter(newChar)
+        end
+    end)
+    table.insert(STATE.AntiStunConns, c1)
+
+    -- Aggressive attribute resetter
+    local c2 = RunService.Heartbeat:Connect(function()
+        if not STATE.Running or not Settings.AntiStun then return end
+        local c = LocalPlayer.Character
+        if not c then return end
+        if c:GetAttribute("UnbreakableAll") ~= true then pcall(function() c:SetAttribute("UnbreakableAll", true) end) end
+        if c:GetAttribute("Stun") ~= 0 then pcall(function() c:SetAttribute("Stun", 0) end) end
+        if c:GetAttribute("Busy") ~= false then pcall(function() c:SetAttribute("Busy", false) end) end
+        if c:GetAttribute("CantMove") ~= false then pcall(function() c:SetAttribute("CantMove", false) end) end
+        if c:GetAttribute("Stunned") ~= false then pcall(function() c:SetAttribute("Stunned", false) end) end
+
+        local hum = c:FindFirstChildOfClass("Humanoid")
+        if hum then
+            if hum.PlatformStand then hum.PlatformStand = false end
+            if hum.Sit then hum.Sit = false end
+        end
+        local hrp = c:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            if hrp.Anchored then hrp.Anchored = false end
+            for _, ch in ipairs(hrp:GetChildren()) do
+                if (ch:IsA("BodyVelocity") or ch:IsA("BodyGyro") or ch:IsA("BodyPosition")) and
+                   ch.Name ~= "FlyVelocity" and ch.Name ~= "FlyGyro" and ch.Name ~= "FarmVelocity" then
+                    pcall(function() ch:Destroy() end)
+                end
+            end
+            local seatWeld = hrp:FindFirstChild("SeatWeld")
+            if seatWeld then pcall(function() seatWeld:Destroy() end) end
+        end
+    end)
+    table.insert(STATE.AntiStunConns, c2)
+end
+
+local function stopAntiStun()
+    clearStunConns()
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- MOVEMENT (Tween only — no Insta)
+-- ═══════════════════════════════════════════════════════════
+local function cleanupMovement()
+    if STATE.PartTeleConn then pcall(function() STATE.PartTeleConn:Disconnect() end); STATE.PartTeleConn = nil end
+    if STATE.TweenObj then pcall(function() STATE.TweenObj:Cancel() end); STATE.TweenObj = nil end
+    if STATE.PartTele then pcall(function() STATE.PartTele:Destroy() end); STATE.PartTele = nil end
+    if STATE.NoclipConn then pcall(function() STATE.NoclipConn:Disconnect() end); STATE.NoclipConn = nil end
+end
+
+local function startNoclip()
+    if STATE.NoclipConn then return end
+    STATE.NoclipConn = RunService.Stepped:Connect(function()
+        if not STATE.Running then return end
+        local char = LocalPlayer.Character
+        if char then
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") and p.CanCollide then
+                    p.CanCollide = false
+                end
+            end
+        end
+    end)
+end
+
+local function TweenTo(targetCF)
+    if not STATE.Running then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hrp or not hum or hum.Health <= 0 then return end
+    if typeof(targetCF) ~= "CFrame" then return end
+
+    local distance = (targetCF.Position - hrp.Position).Magnitude
+    startNoclip()
+
+    if distance <= 25 then
+        if STATE.TweenObj then pcall(function() STATE.TweenObj:Cancel() end); STATE.TweenObj = nil end
+        local speed = STATE.ReachedTarget and Settings.NearSpeed or Settings.FarSpeed
+        local newCF = hrp.CFrame:Lerp(targetCF, math.min(1, speed * 0.016 / math.max(distance, 0.001)))
+        hrp.CFrame = newCF
+        if STATE.PartTele and STATE.PartTele.Parent then STATE.PartTele.CFrame = newCF end
+        return
+    end
+
+    if not (STATE.PartTele and STATE.PartTele.Parent == char) then
+        local stale = char:FindFirstChild("PartTele")
+        if stale then stale:Destroy() end
+        if STATE.PartTeleConn then STATE.PartTeleConn:Disconnect(); STATE.PartTeleConn = nil end
+        local pt = Instance.new("Part")
+        pt.Size = Vector3.new(10, 1, 10)
+        pt.Name = "PartTele"
+        pt.Anchored = true
+        pt.Transparency = 1
+        pt.CanCollide = false
+        pt.CFrame = hrp.CFrame
+        pt.Parent = char
+        STATE.PartTele = pt
+        STATE.PartTeleConn = pt:GetPropertyChangedSignal("CFrame"):Connect(function()
+            if STATE.Running and LocalPlayer.Character == char then
+                local h = char:FindFirstChild("HumanoidRootPart")
+                if h then
+                    h.CFrame = pt.CFrame
+                    h.AssemblyLinearVelocity = Vector3.zero
+                end
+            end
+        end)
+    end
+
+    local pt = STATE.PartTele
+    pt.Anchored = true
+    pt.CanCollide = false
+    if (pt.Position - hrp.Position).Magnitude > 40 then pt.CFrame = hrp.CFrame end
+    if STATE.TweenObj then pcall(function() STATE.TweenObj:Cancel() end) end
+
+    local speed = Settings.TweenSpeed
+    local duration = math.max(distance / speed, 0.05)
+    STATE.TweenObj = TweenService:Create(pt, TweenInfo.new(duration, Enum.EasingStyle.Linear), { CFrame = targetCF })
+    STATE.TweenObj:Play()
+end
+
+local function tweenTPToPlayer(player)
+    if not player or not player.Character then return false end
+    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local tHrp = player.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp or not tHrp then return false end
+    local targetCF = tHrp.CFrame * CFrame.new(0, 0, -3)
+    TweenTo(targetCF)
+    return true
+end
+
+local function flyUp(height)
+    local char = LocalPlayer.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    local h = height or Settings.FlyUpHeight
+    local targetPos = hrp.Position + Vector3.new(0, h, 0)
+    local pt = STATE.PartTele
+    if not pt or not pt.Parent then
+        pt = Instance.new("Part")
+        pt.Size = Vector3.new(10, 1, 10)
+        pt.Name = "PartTele"
+        pt.Anchored = true
+        pt.Transparency = 1
+        pt.CanCollide = false
+        pt.CFrame = hrp.CFrame
+        pt.Parent = char
+        STATE.PartTele = pt
+        if STATE.PartTeleConn then STATE.PartTeleConn:Disconnect() end
+        STATE.PartTeleConn = pt:GetPropertyChangedSignal("CFrame"):Connect(function()
+            if STATE.Running and LocalPlayer.Character == char then
+                local hh = char:FindFirstChild("HumanoidRootPart")
+                if hh then
+                    hh.CFrame = pt.CFrame
+                    hh.AssemblyLinearVelocity = Vector3.zero
+                end
+            end
+        end)
+    end
+    if STATE.TweenObj then pcall(function() STATE.TweenObj:Cancel() end) end
+    local duration = h / Settings.FarSpeed
+    STATE.TweenObj = TweenService:Create(pt, TweenInfo.new(duration, Enum.EasingStyle.Linear), { CFrame = CFrame.new(targetPos) })
+    STATE.TweenObj:Play()
+    print("[AB] 🚀 Flying up to " .. h)
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- MELEE LOCK
+-- ═══════════════════════════════════════════════════════════
+local MELEE_KEYWORDS = {
+    "godhuman", "electric claw", "superhuman", "dragon talon", "death step",
+    "sharkman karate", "combat", "black leg", "electro", "fishman karate",
+    "dragon breath", "sanguine", "claw"
+}
+
+local function isMeleeTool(tool)
+    if not tool or not tool:IsA("Tool") then return false end
+    if tool.ToolTip == "Melee" then return true end
+    local name = string.lower(tool.Name)
+    for _, kw in ipairs(MELEE_KEYWORDS) do
+        if string.find(name, kw) then return true end
+    end
+    return false
+end
+
+local function findMeleeTool()
+    local char = LocalPlayer.Character
+    local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+    if char then
+        for _, t in ipairs(char:GetChildren()) do
+            if t:IsA("Tool") and isMeleeTool(t) then return t end
+        end
+    end
+    if bp then
+        for _, t in ipairs(bp:GetChildren()) do
+            if t:IsA("Tool") and isMeleeTool(t) then return t end
+        end
+    end
+    return nil
+end
+
+local function enforceMeleeLock()
+    if not Settings.MeleeLock or not STATE.Running then return end
+    local now = tick()
+    if now - STATE.LastMeleeSwap < 0.2 then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+    local equipped = char:FindFirstChildOfClass("Tool")
+    if equipped and isMeleeTool(equipped) then return end
+    STATE.LastMeleeSwap = now
+    local melee = findMeleeTool()
+    if not melee then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then pcall(function() hum:EquipTool(melee) end) end
+end
+
+local function startMeleeLockWatcher()
+    if STATE.MeleeLockConn then return end
+    STATE.MeleeLockConn = RunService.Heartbeat:Connect(function()
+        if not STATE.Running then return end
+        enforceMeleeLock()
+    end)
+end
+
+local function stopMeleeLockWatcher()
+    if STATE.MeleeLockConn then
+        pcall(function() STATE.MeleeLockConn:Disconnect() end)
+        STATE.MeleeLockConn = nil
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- FRUIT M1 (5 hits — Diagonal Void Vector)
+-- ═══════════════════════════════════════════════════════════
+local function getPlayerFruit()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    for _, tool in pairs(char:GetChildren()) do
+        if tool:IsA("Tool") and tool.ToolTip == "Blox Fruit" then return tool end
+    end
+    local bp = LocalPlayer:FindFirstChild("Backpack")
+    if bp then
+        for _, tool in pairs(bp:GetChildren()) do
+            if tool:IsA("Tool") and tool.ToolTip == "Blox Fruit" then return tool end
+        end
+    end
+    return nil
+end
+
+local function startFruitFastAttack()
+    if STATE.FruitThread then task.cancel(STATE.FruitThread) end
+    STATE.FruitThread = task.spawn(function()
+        while STATE.Running do
+            task.wait(Settings.FruitM1Interval)
+            if not Settings.FruitM1Enabled then continue end
+            if STATE.FlyingUp or STATE.WaitingToHop or STATE.SafeModeActive then continue end
+
+            local fruit = getPlayerFruit()
+            if not fruit then continue end
+            local remote = fruit:FindFirstChild("LeftClickRemote")
+            if not remote then continue end
+
+            for i = 1, 5 do
+                if not STATE.Running then break end
+                if STATE.SafeModeActive then break end
+                pcall(function()
+                    remote:FireServer(Settings.VoidVector, i, true)
+                end)
+                task.wait(0.05)
+            end
+        end
+    end)
+end
+
+local function stopFruitFastAttack()
+    if STATE.FruitThread then task.cancel(STATE.FruitThread); STATE.FruitThread = nil end
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- MELEE FAST ATTACK
+-- ═══════════════════════════════════════════════════════════
+local Net = ReplicatedStorage:FindFirstChild("Modules") and ReplicatedStorage.Modules:FindFirstChild("Net")
+local RegisterAttack = Net and Net:FindFirstChild("RE/RegisterAttack")
+local RegisterHit    = Net and Net:FindFirstChild("RE/RegisterHit")
+
+local function fireMeleeAttack(targetPlayer)
+    local char = LocalPlayer.Character
+    local myHrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not myHrp then return end
+
+    local tool = char:FindFirstChildOfClass("Tool")
+    if tool then pcall(function() tool:Activate() end) end
+
+    if not RegisterAttack or not RegisterHit then return end
+
+    local hitList = {}
+    local t = targetPlayer
+    if t and t.Character then
+        local tChar = t.Character
+        local tHum = tChar:FindFirstChildOfClass("Humanoid")
+        local tPart = tChar:FindFirstChild("Head") or tChar:FindFirstChild("HumanoidRootPart")
+        if tHum and tHum.Health > 0 and tPart then
+            table.insert(hitList, {tChar, tPart})
+        end
+    end
+
+    if #hitList > 0 then
+        pcall(function()
+            RegisterAttack:FireServer(0)
+            RegisterHit:FireServer(hitList[1][2], hitList)
+        end)
+    end
+end
+
+local function startMeleeFastAttack()
+    if STATE.MeleeThread then task.cancel(STATE.MeleeThread) end
+    STATE.MeleeThread = task.spawn(function()
+        while STATE.Running do
+            task.wait(Settings.MeleeInterval)
+            if not Settings.MeleeEnabled then continue end
+            if STATE.FlyingUp or STATE.WaitingToHop or STATE.SafeModeActive then continue end
+            enforceMeleeLock()
+            local t = STATE.Target
+            if t then pcall(fireMeleeAttack, t) end
+        end
+    end)
+end
+
+local function stopMeleeFastAttack()
+    if STATE.MeleeThread then task.cancel(STATE.MeleeThread); STATE.MeleeThread = nil end
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- AUTO SKILLS
+-- ═══════════════════════════════════════════════════════════
+local function fireBuso()
+    if not Settings.AutoBuso then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+    if char:FindFirstChild("HasBuso") or char:GetAttribute("HasBuso") == true then return end
+    if CommF then pcall(function() CommF:InvokeServer("Buso") end) end
+end
+
+local v4Last = 0
+local function tryActivateV4()
+    if not Settings.AutoV4 then return false end
+    local now = tick()
+    if now - v4Last < 2 then return false end
+    local char = LocalPlayer.Character
+    if not char then return false end
+    local energy = char:FindFirstChild("RaceEnergy")
+    if not energy or (tonumber(energy.Value) or 0) < 1 then return false end
+    local trans = char:FindFirstChild("RaceTransformed")
+    if trans and trans.Value == true then return false end
+    v4Last = now
+    pcall(function() if CommE then CommE:FireServer("ActivateAwakening", true) end end)
+    pcall(function()
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Y, false, game)
+        task.wait(0.05)
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Y, false, game)
+    end)
+    return true
+end
+
+local instLast = 0
+local function tryInstinct()
+    if not Settings.AutoInstinct then return false end
+    local char = LocalPlayer.Character
+    if not char then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    if char:GetAttribute("Busy") == true then return false end
+    local now = tick()
+    if now - instLast < 1.5 then return false end
+    if CollectionService:HasTag(char, "Ken") then return false end
+    instLast = now
+    pcall(function() if CommE then CommE:FireServer("Ken", true) end end)
+    return true
+end
+
+local function enablePvP()
+    if not CommF then return false end
+    return pcall(function() CommF:InvokeServer("EnablePvp") end)
+end
+
+LocalPlayer.CharacterAdded:Connect(function(newChar)
+    if not STATE.Running or not Settings.AutoPvPOnDeath then return end
+    task.spawn(function()
+        for i = 1, 8 do
+            task.wait(0.5)
+            if not STATE.Running then return end
+            local c = LocalPlayer.Character
+            if c == newChar then
+                local h = c:FindFirstChildOfClass("Humanoid")
+                if h and h.Health > 0 then
+                    if enablePvP() then break end
+                end
+            end
+        end
+    end)
+end)
+
+-- ═══════════════════════════════════════════════════════════
+-- TARGET
+-- ═══════════════════════════════════════════════════════════
+local function findTarget()
+    if STATE.ManualTarget then
+        local ok, valid = pcall(isTargetValid, STATE.ManualTarget, Settings.MaxDist)
+        if ok and valid then
+            return STATE.ManualTarget, 0
+        else
+            STATE.ManualTarget = nil
+        end
+    end
+
+    local best, bd = nil, math.huge
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and not STATE.Killed[p] then
+            local ok, valid, d = pcall
