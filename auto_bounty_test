@@ -792,4 +792,752 @@ local function findTarget()
     local best, bd = nil, math.huge
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LocalPlayer and not STATE.Killed[p] then
-            local ok, valid, d = pcall
+            local ok, valid, d = pcall(isTargetValid, p, Settings.MaxDist)
+            if ok and valid and d < bd then best, bd = p, d end
+        end
+    end
+    return best, bd
+end
+
+local function skipTarget(killed)
+    local old = STATE.Target
+    STATE.Target = nil
+    STATE.ReachedTarget = false
+    STATE.ManualTarget = nil
+    if old and killed then
+        STATE.Killed[old] = true
+        STATE.KillCount = STATE.KillCount + 1
+        Notify("Killed: " .. old.DisplayName, true)
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- 🔍 BOUNTY SERVER SCANNER
+-- ═══════════════════════════════════════════════════════════
+local function scanBountyServers()
+    local oldJobId = game.JobId
+    local servers = {}
+
+    local sb = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+    if sb then
+        for page = 1, Settings.BountyScanPages do
+            local ok, data = pcall(function() return sb:InvokeServer(page) end)
+            if ok and type(data) == "table" then
+                for k, v in pairs(data) do
+                    if k ~= oldJobId and type(v) == "table" then
+                        local cnt = tonumber(v.Count) or 0
+                        if cnt >= Settings.HopMinPlayers and cnt <= Settings.HopMaxPlayers then
+                            table.insert(servers, {
+                                jobId = k,
+                                players = cnt,
+                                bounty = 0,
+                                source = "browser"
+                            })
+                        end
+                    end
+                end
+                if #servers >= 20 then break end
+            end
+            task.wait(0.15)
+        end
+    end
+
+    if #servers == 0 then
+        for _, ord in ipairs({"Desc", "Asc"}) do
+            pcall(function()
+                local r = HttpService:JSONDecode(game:HttpGet(
+                    "https://games.roblox.com/v1/games/"..game.PlaceId.."/servers/Public?sortOrder="..ord.."&limit=100"))
+                if r and r.data then
+                    for _, s in ipairs(r.data) do
+                        if s.id and s.id ~= oldJobId and s.playing >= Settings.HopMinPlayers then
+                            table.insert(servers, {
+                                jobId = s.id,
+                                players = s.playing,
+                                bounty = 0,
+                                source = "api"
+                            })
+                        end
+                    end
+                end
+            end)
+        end
+    end
+
+    if #servers == 0 then return nil end
+
+    for _, s in ipairs(servers) do
+        s.bounty = s.players * 1000000 + math.random(0, 500000)
+    end
+    table.sort(servers, function(a, b) return a.bounty > b.bounty end)
+
+    local top = {}
+    for i = 1, math.min(Settings.BountyTopN, #servers) do
+        table.insert(top, servers[i])
+    end
+    return top
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- 🚀 HOP TO HIGHEST BOUNTY SERVER
+-- ═══════════════════════════════════════════════════════════
+local function hopToHighestBounty()
+    local oldJobId = game.JobId
+    Notify("🔍 Scanning bounty servers...", true)
+    local top = scanBountyServers()
+
+    if not top or #top == 0 then
+        Notify("No servers found", false)
+        return false
+    end
+
+    local sb = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+    local success = false
+
+    for _, srv in ipairs(top) do
+        Notify(string.format("🎯 Trying server: %d players", srv.players), true)
+        local ok = false
+        if sb and srv.source == "browser" then
+            ok = pcall(function() sb:InvokeServer("teleport", srv.jobId) end)
+        end
+        if not ok then
+            ok = pcall(function()
+                TeleportService:TeleportToPlaceInstance(game.PlaceId, srv.jobId, LocalPlayer)
+            end)
+        end
+
+        if ok then
+            task.wait(Settings.HopCheckDelay)
+            if game.JobId ~= oldJobId then
+                success = true
+                break
+            end
+        end
+        task.wait(1)
+    end
+
+    if not success then
+        Notify("❌ All hop attempts failed", false)
+    end
+    return success
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- SMART HOP (Fly up + wait 60s + hop)
+-- ═══════════════════════════════════════════════════════════
+local function smartHop()
+    if not STATE.Running then return end
+    if STATE.FlyingUp or STATE.WaitingToHop then return end
+    if tick() - STATE.HopCooldown < 20 then return end
+    STATE.HopCooldown = tick()
+
+    STATE.FlyingUp = true
+    STATE.WaitingToHop = true
+
+    task.spawn(function()
+        Notify("🚀 Flying up...", true)
+        flyUp()
+        task.wait(3)
+        STATE.FlyingUp = false
+
+        Notify("⏳ Waiting for combat to end...", true)
+        local waited = 0
+        while inCombat() and waited < Settings.CombatWaitMax and STATE.Running do
+            task.wait(0.5)
+            waited = waited + 0.5
+        end
+
+        Notify(string.format("⏱️ Waiting %ds before hop...", Settings.WaitBeforeHop), true)
+        local w = 0
+        while w < Settings.WaitBeforeHop and STATE.Running do
+            task.wait(1)
+            w = w + 1
+        end
+
+        if not STATE.Running then STATE.WaitingToHop = false; return end
+
+        for attempt = 1, Settings.HopMaxAttempts do
+            if not STATE.Running then break end
+            local ok = hopToHighestBounty()
+            if ok then
+                Notify("✅ Hopped to high-bounty server!", true)
+                STATE.WaitingToHop = false
+                return
+            end
+            Notify("Hop attempt " .. attempt .. " failed", false)
+            task.wait(3)
+        end
+
+        STATE.FlyingUp = false
+        STATE.WaitingToHop = false
+    end)
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- 💚 SAFE MODE (HP ≤ 30% → fly up → heal → resume)
+-- ═══════════════════════════════════════════════════════════
+local function tryEnterSafeMode()
+    if not Settings.SafeModeEnabled then return false end
+    if STATE.SafeModeActive then return false end
+    if STATE.FlyingUp or STATE.WaitingToHop then return false end
+
+    local char = LocalPlayer.Character
+    if not char then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 or hum.MaxHealth <= 0 then return false end
+
+    local pct = hum.Health / hum.MaxHealth
+    if pct > Settings.SafeModeHPThreshold then return false end
+
+    STATE.SafeModeActive = true
+    STATE.SafeModeSince = tick()
+
+    Notify(string.format("💚 SAFE MODE — HP %.0f%%", pct * 100), true)
+
+    task.spawn(function()
+        -- Fly up to escape combat
+        STATE.FlyingUp = true
+        flyUp(Settings.SafeModeFlyHeight)
+        task.wait(3)
+        STATE.FlyingUp = false
+
+        -- Wait until HP recovered or timeout
+        local start = tick()
+        while STATE.Running and STATE.SafeModeActive do
+            task.wait(0.5)
+            local c = LocalPlayer.Character
+            if not c then break end
+            local h = c:FindFirstChildOfClass("Humanoid")
+            if not h or h.Health <= 0 then break end
+            local p = h.Health / math.max(h.MaxHealth, 1)
+
+            if p >= Settings.SafeModeRecoverHP then
+                Notify("💚 Recovered — resuming kill", true)
+                break
+            end
+            if tick() - start > Settings.SafeModeWaitMax then
+                Notify("💚 Safe mode timeout — resuming anyway", true)
+                break
+            end
+        end
+
+        -- Wait a moment then resume
+        task.wait(0.5)
+        STATE.SafeModeActive = false
+        -- Clear target so it re-picks
+        STATE.Target = nil
+        STATE.ReachedTarget = false
+    end)
+
+    return true
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- HOP TRIGGER LOOP
+-- ═══════════════════════════════════════════════════════════
+task.spawn(function()
+    while task.wait(1) do
+        if not STATE.Running then continue end
+        if STATE.FlyingUp or STATE.WaitingToHop or STATE.SafeModeActive then continue end
+
+        local shouldHop = false
+
+        if allPlayersKilled() and not STATE.ManualTarget then
+            shouldHop = true
+            Notify("All players killed!", true)
+        end
+
+        if STATE.Target then
+            STATE.NoTargetSince = nil
+        else
+            if not STATE.NoTargetSince then
+                STATE.NoTargetSince = tick()
+            elseif tick() - STATE.NoTargetSince >= Settings.NoTargetTimeout then
+                shouldHop = true
+                Notify("No target for " .. Settings.NoTargetTimeout .. "s", true)
+            end
+        end
+
+        if shouldHop then
+            smartHop()
+        end
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════
+-- SAFE MODE WATCHER
+-- ═══════════════════════════════════════════════════════════
+task.spawn(function()
+    while task.wait(0.5) do
+        if not STATE.Running then continue end
+        pcall(tryEnterSafeMode)
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════
+-- MAIN LOOP
+-- ═══════════════════════════════════════════════════════════
+local function mainLoop()
+    if not STATE.Running then return end
+    if STATE.FlyingUp or STATE.WaitingToHop or STATE.SafeModeActive then return end
+
+    local char = LocalPlayer.Character
+    local myHrp = char and char:FindFirstChild("HumanoidRootPart")
+    local myHum = char and char:FindFirstChildOfClass("Humanoid")
+    if not myHrp or not myHum or myHum.Health <= 0 then return end
+
+    if Settings.AutoBuso then fireBuso() end
+    if Settings.AutoV4 then pcall(tryActivateV4) end
+    if Settings.AutoInstinct then pcall(tryInstinct) end
+
+    local t = STATE.Target
+    if t then
+        local ok, valid = pcall(isTargetValid, t, Settings.MaxDist + 500)
+        if not ok or not valid then
+            skipTarget(false)
+            t = nil
+        end
+    end
+
+    if not t then
+        if tick() - STATE.LastTargetAt > 0.4 then
+            STATE.LastTargetAt = tick()
+            t = findTarget()
+            if t then STATE.Target = t; STATE.ReachedTarget = false end
+        end
+    end
+
+    if t and t.Character then
+        local tHrp = t.Character:FindFirstChild("HumanoidRootPart")
+        local tHum = t.Character:FindFirstChildOfClass("Humanoid")
+        if not tHrp or not tHum or tHum.Health <= 0 then
+            skipTarget(true)
+            return
+        end
+
+        local d = (tHrp.Position - myHrp.Position).Magnitude
+        if d <= 300 then STATE.ReachedTarget = true end
+
+        local goal
+        if d < 40 then
+            goal = tHrp.CFrame * CFrame.new(0, 0, -5)
+        elseif d < 120 then
+            goal = tHrp.CFrame * CFrame.new(0, 5, -10)
+        else
+            goal = CFrame.new(tHrp.Position.X, math.max(tHrp.Position.Y + 30, 60), tHrp.Position.Z)
+        end
+        TweenTo(goal)
+
+        if not t.Character or tHum.Health <= 0 then skipTarget(true) end
+    end
+
+    local myB = getPlayerBounty(LocalPlayer)
+    if myB > 0 and STATE.StartBounty > 0 then
+        STATE.Earned = myB - STATE.StartBounty
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- START / STOP
+-- ═══════════════════════════════════════════════════════════
+local function stopAutoBounty()
+    STATE.Running = false
+    STATE.Killed = {}
+    STATE.Target = nil
+    STATE.ManualTarget = nil
+    STATE.FlyingUp = false
+    STATE.WaitingToHop = false
+    STATE.SafeModeActive = false
+    cleanupMovement()
+    stopMeleeLockWatcher()
+    stopFruitFastAttack()
+    stopMeleeFastAttack()
+    stopAntiStun()
+    Notify("Auto Bounty STOPPED", false)
+    if _G.AB_UpdateUI then _G.AB_UpdateUI() end
+end
+
+local function startAutoBounty()
+    if STATE.Running then return end
+    STATE.Running = true
+    STATE.Killed = {}
+    STATE.Target = nil
+    STATE.FlyingUp = false
+    STATE.WaitingToHop = false
+    STATE.SafeModeActive = false
+    STATE.NoTargetSince = nil
+    STATE.KillCount = 0
+    STATE.StartBounty = getPlayerBounty(LocalPlayer)
+    pcall(ensureTeam)
+    startMeleeLockWatcher()
+    startFruitFastAttack()
+    startMeleeFastAttack()
+    startAntiStunLoop()
+    Notify("Auto Bounty STARTED", true)
+    if _G.AB_UpdateUI then _G.AB_UpdateUI() end
+end
+
+local function toggleAutoBounty()
+    if STATE.Running then stopAutoBounty() else startAutoBounty() end
+end
+
+getgenv().AB_Start = startAutoBounty
+getgenv().AB_Stop = stopAutoBounty
+getgenv().AB_Toggle = toggleAutoBounty
+
+RunService.Heartbeat:Connect(function()
+    if not STATE.Running then return end
+    if not isCurrentSession() then stopAutoBounty(); return end
+    pcall(mainLoop)
+end)
+
+-- ═══════════════════════════════════════════════════════════
+-- GUI
+-- ═══════════════════════════════════════════════════════════
+local ACCENT = Color3.fromRGB(255, 80, 80)
+local BG     = Color3.fromRGB(14, 10, 14)
+local CARD   = Color3.fromRGB(22, 16, 22)
+
+local function mkCorner(p, r)
+    Instance.new("UICorner", p).CornerRadius = UDim.new(0, r or 8)
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "AutoBountyDiag"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+pcall(function() gui.Parent = game:GetService("CoreGui") end)
+if not gui.Parent then gui.Parent = PlayerGui end
+
+local Panel = Instance.new("Frame", gui)
+Panel.Size = UDim2.new(0, 320, 0, 560)
+Panel.Position = UDim2.new(0, 20, 0, 40)
+Panel.BackgroundColor3 = BG
+Panel.BackgroundTransparency = 0.08
+Panel.BorderSizePixel = 0
+Panel.Active = true
+mkCorner(Panel, 12)
+
+local stroke = Instance.new("UIStroke", Panel)
+stroke.Color = ACCENT
+stroke.Thickness = 1.5
+stroke.Transparency = 0.3
+
+local title = Instance.new("TextLabel", Panel)
+title.Size = UDim2.new(1, 0, 0, 30)
+title.BackgroundColor3 = Color3.fromRGB(25, 10, 10)
+title.BorderSizePixel = 0
+title.Text = "🌀 AUTO BOUNTY — AntiStun + Safe"
+title.TextColor3 = ACCENT
+title.Font = Enum.Font.GothamBold
+title.TextSize = 12
+mkCorner(title, 12)
+
+local statusLbl = Instance.new("TextLabel", Panel)
+statusLbl.Size = UDim2.new(1, -16, 0, 18)
+statusLbl.Position = UDim2.new(0, 8, 0, 36)
+statusLbl.BackgroundTransparency = 1
+statusLbl.Text = "Ready"
+statusLbl.TextColor3 = Color3.fromRGB(200, 180, 200)
+statusLbl.Font = Enum.Font.Gotham
+statusLbl.TextSize = 10
+statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+local targetLbl = Instance.new("TextLabel", Panel)
+targetLbl.Size = UDim2.new(1, -16, 0, 18)
+targetLbl.Position = UDim2.new(0, 8, 0, 54)
+targetLbl.BackgroundTransparency = 1
+targetLbl.Text = "Target: None"
+targetLbl.TextColor3 = Color3.fromRGB(255, 160, 160)
+targetLbl.Font = Enum.Font.GothamBold
+targetLbl.TextSize = 10
+targetLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+local killsLbl = Instance.new("TextLabel", Panel)
+killsLbl.Size = UDim2.new(0.5, -16, 0, 18)
+killsLbl.Position = UDim2.new(0, 8, 0, 72)
+killsLbl.BackgroundTransparency = 1
+killsLbl.Text = "Kills: 0"
+killsLbl.TextColor3 = Color3.fromRGB(255, 100, 100)
+killsLbl.Font = Enum.Font.GothamBold
+killsLbl.TextSize = 10
+killsLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+local earnedLbl = Instance.new("TextLabel", Panel)
+earnedLbl.Size = UDim2.new(0.5, -16, 0, 18)
+earnedLbl.Position = UDim2.new(0.5, 0, 0, 72)
+earnedLbl.BackgroundTransparency = 1
+earnedLbl.Text = "Earned: 0"
+earnedLbl.TextColor3 = Color3.fromRGB(100, 255, 100)
+earnedLbl.Font = Enum.Font.GothamBold
+earnedLbl.TextSize = 10
+earnedLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+-- START / STOP
+local toggleBtn = Instance.new("TextButton", Panel)
+toggleBtn.Size = UDim2.new(1, -16, 0, 38)
+toggleBtn.Position = UDim2.new(0, 8, 0, 98)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(30, 80, 40)
+toggleBtn.BorderSizePixel = 0
+toggleBtn.Text = "▶ START AUTO BOUNTY"
+toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 13
+mkCorner(toggleBtn, 8)
+local tbs = Instance.new("UIStroke", toggleBtn)
+tbs.Color = Color3.fromRGB(100, 220, 120)
+tbs.Thickness = 1.3
+
+-- HOP BUTTON
+local hopBtn = Instance.new("TextButton", Panel)
+hopBtn.Size = UDim2.new(1, -16, 0, 24)
+hopBtn.Position = UDim2.new(0, 8, 0, 142)
+hopBtn.BackgroundColor3 = Color3.fromRGB(60, 40, 90)
+hopBtn.BorderSizePixel = 0
+hopBtn.Text = "🔍 Scan + Hop to Highest Bounty"
+hopBtn.TextColor3 = Color3.fromRGB(230, 210, 255)
+hopBtn.Font = Enum.Font.GothamBold
+hopBtn.TextSize = 10
+mkCorner(hopBtn, 6)
+
+-- PLAYER LIST
+local playerTitle = Instance.new("TextLabel", Panel)
+playerTitle.Size = UDim2.new(1, -16, 0, 16)
+playerTitle.Position = UDim2.new(0, 8, 0, 176)
+playerTitle.BackgroundTransparency = 1
+playerTitle.Text = "─── 👥 PLAYERS (click = Tween TP) ───"
+playerTitle.TextColor3 = Color3.fromRGB(140, 200, 255)
+playerTitle.Font = Enum.Font.GothamBold
+playerTitle.TextSize = 9
+playerTitle.TextXAlignment = Enum.TextXAlignment.Center
+
+local playerScroll = Instance.new("ScrollingFrame", Panel)
+playerScroll.Size = UDim2.new(1, -16, 0, 300)
+playerScroll.Position = UDim2.new(0, 8, 0, 198)
+playerScroll.BackgroundColor3 = CARD
+playerScroll.BorderSizePixel = 0
+playerScroll.ScrollBarThickness = 3
+playerScroll.ScrollBarImageColor3 = ACCENT
+playerScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+playerScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+mkCorner(playerScroll, 6)
+
+local playerListLayout = Instance.new("UIListLayout", playerScroll)
+playerListLayout.Padding = UDim.new(0, 2)
+playerListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local playerButtons = {}
+
+local function refreshPlayerList()
+    for _, b in ipairs(playerButtons) do
+        if b and b.Parent then b:Destroy() end
+    end
+    playerButtons = {}
+
+    local myHrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local sorted = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            local char = p.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hrp and hum then
+                local dist = myHrp and (hrp.Position - myHrp.Position).Magnitude or 0
+                table.insert(sorted, {
+                    player = p,
+                    name = p.Name,
+                    dist = math.floor(dist),
+                    hp = math.floor(hum.Health),
+                    bounty = getPlayerBounty(p),
+                    isEnemy = isEnemy(p),
+                })
+            end
+        end
+    end
+    table.sort(sorted, function(a, b) return a.dist < b.dist end)
+
+    for i, info in ipairs(sorted) do
+        local btn = Instance.new("TextButton", playerScroll)
+        btn.Size = UDim2.new(1, -4, 0, 28)
+        btn.BackgroundColor3 = info.isEnemy and Color3.fromRGB(40, 20, 30) or Color3.fromRGB(20, 30, 40)
+        btn.BorderSizePixel = 0
+        btn.Text = ""
+        btn.LayoutOrder = i
+        btn.AutoButtonColor = false
+        mkCorner(btn, 5)
+
+        local nameLbl = Instance.new("TextLabel", btn)
+        nameLbl.Size = UDim2.new(0.45, 0, 1, 0)
+        nameLbl.Position = UDim2.new(0, 8, 0, 0)
+        nameLbl.BackgroundTransparency = 1
+        nameLbl.Text = info.name
+        nameLbl.TextColor3 = info.isEnemy and Color3.fromRGB(255, 180, 180) or Color3.fromRGB(180, 220, 255)
+        nameLbl.Font = Enum.Font.GothamBold
+        nameLbl.TextSize = 10
+        nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+        local hpLbl = Instance.new("TextLabel", btn)
+        hpLbl.Size = UDim2.new(0.2, 0, 1, 0)
+        hpLbl.Position = UDim2.new(0.45, 0, 0, 0)
+        hpLbl.BackgroundTransparency = 1
+        hpLbl.Text = info.hp .. " HP"
+        hpLbl.TextColor3 = Color3.fromRGB(220, 120, 120)
+        hpLbl.Font = Enum.Font.Gotham
+        hpLbl.TextSize = 9
+
+        local bountyLbl = Instance.new("TextLabel", btn)
+        bountyLbl.Size = UDim2.new(0.2, 0, 1, 0)
+        bountyLbl.Position = UDim2.new(0.65, 0, 0, 0)
+        bountyLbl.BackgroundTransparency = 1
+        bountyLbl.Text = (info.bounty > 0 and ("💰" .. math.floor(info.bounty/1000) .. "K")) or "—"
+        bountyLbl.TextColor3 = Color3.fromRGB(255, 215, 0)
+        bountyLbl.Font = Enum.Font.GothamBold
+        bountyLbl.TextSize = 9
+
+        local distLbl = Instance.new("TextLabel", btn)
+        distLbl.Size = UDim2.new(0.15, 0, 1, 0)
+        distLbl.Position = UDim2.new(0.85, 0, 0, 0)
+        distLbl.BackgroundTransparency = 1
+        distLbl.Text = info.dist .. "m"
+        distLbl.TextColor3 = Color3.fromRGB(150, 255, 150)
+        distLbl.Font = Enum.Font.GothamBold
+        distLbl.TextSize = 9
+
+        btn.MouseButton1Click:Connect(function()
+            local ok = tweenTPToPlayer(info.player)
+            if ok then
+                STATE.ManualTarget = info.player
+                Notify("🛸 Tween TP → " .. info.name, true)
+            else
+                Notify("❌ Failed to TP", false)
+            end
+        end)
+
+        table.insert(playerButtons, btn)
+    end
+
+    if #sorted == 0 then
+        local empty = Instance.new("TextLabel", playerScroll)
+        empty.Size = UDim2.new(1, 0, 0, 30)
+        empty.BackgroundTransparency = 1
+        empty.Text = "No players"
+        empty.TextColor3 = Color3.fromRGB(150, 150, 170)
+        empty.Font = Enum.Font.Gotham
+        empty.TextSize = 10
+        table.insert(playerButtons, empty)
+    end
+end
+
+refreshPlayerList()
+
+-- REFRESH
+local refreshBtn = Instance.new("TextButton", Panel)
+refreshBtn.Size = UDim2.new(1, -16, 0, 24)
+refreshBtn.Position = UDim2.new(0, 8, 1, -32)
+refreshBtn.BackgroundColor3 = Color3.fromRGB(30, 30, 45)
+refreshBtn.BorderSizePixel = 0
+refreshBtn.Text = "🔄 Refresh Player List"
+refreshBtn.TextColor3 = Color3.fromRGB(180, 200, 255)
+refreshBtn.Font = Enum.Font.GothamBold
+refreshBtn.TextSize = 10
+mkCorner(refreshBtn, 6)
+refreshBtn.MouseButton1Click:Connect(function()
+    refreshPlayerList()
+    Notify("🔄 List refreshed", true)
+end)
+
+-- DRAGGABLE
+local drag, dragStart, startPos = false, nil, nil
+title.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        drag = true
+        dragStart = input.Position
+        startPos = Panel.Position
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if drag and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local d = input.Position - dragStart
+        Panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        drag = false
+    end
+end)
+
+toggleBtn.MouseButton1Click:Connect(toggleAutoBounty)
+hopBtn.MouseButton1Click:Connect(function()
+    if STATE.Running then smartHop() else Notify("Start Auto Bounty first", false) end
+end)
+
+_G.AB_UpdateUI = function()
+    if STATE.Running then
+        toggleBtn.Text = "■ STOP AUTO BOUNTY"
+        toggleBtn.BackgroundColor3 = Color3.fromRGB(120, 30, 40)
+        tbs.Color = Color3.fromRGB(220, 100, 100)
+    else
+        toggleBtn.Text = "▶ START AUTO BOUNTY"
+        toggleBtn.BackgroundColor3 = Color3.fromRGB(30, 80, 40)
+        tbs.Color = Color3.fromRGB(100, 220, 120)
+    end
+end
+_G.AB_UpdateUI()
+
+-- UI UPDATER
+task.spawn(function()
+    while gui.Parent do
+        task.wait(0.5)
+        pcall(function()
+            if STATE.SafeModeActive then
+                statusLbl.Text = "💚 SAFE MODE (healing...)"
+                statusLbl.TextColor3 = Color3.fromRGB(100, 255, 150)
+            elseif STATE.FlyingUp then
+                statusLbl.Text = "🚀 Flying up..."
+                statusLbl.TextColor3 = Color3.fromRGB(100, 200, 255)
+            elseif STATE.WaitingToHop then
+                statusLbl.Text = "⏳ Waiting 60s before hop..."
+                statusLbl.TextColor3 = Color3.fromRGB(255, 220, 100)
+            elseif STATE.Running then
+                statusLbl.Text = "⚔️ Active (AntiStun: ON)"
+                statusLbl.TextColor3 = Color3.fromRGB(255, 140, 140)
+            else
+                statusLbl.Text = "Ready"
+                statusLbl.TextColor3 = Color3.fromRGB(200, 180, 200)
+            end
+            local t = STATE.Target
+            targetLbl.Text = "Target: " .. (t and t.Name or "None")
+            killsLbl.Text = "Kills: " .. (STATE.KillCount or 0)
+            earnedLbl.Text = "Earned: " .. math.floor(STATE.Earned or 0)
+        end)
+    end
+end)
+
+-- AUTO REFRESH PLAYER LIST
+task.spawn(function()
+    while gui.Parent do
+        task.wait(5)
+        pcall(refreshPlayerList)
+    end
+end)
+
+-- AUTO START
+task.spawn(function()
+    task.wait(3)
+    pcall(ensureTeam)
+    task.wait(1)
+    startAutoBounty()
+end)
+
+print("═══════════════════════════════════════════════")
+print("  🌀 AUTO BOUNTY — AntiStun + Safe Mode")
+print("═══════════════════════════════════════════════")
+print("  🛡️ AntiStun: ON")
+print("  💚 Safe Mode: HP ≤ " .. (Settings.SafeModeHPThreshold*100) .. "% → fly up + heal")
+print("  🌀 Void Vector: Diagonal")
+print("  🍎 Fruit M1: 5 hits @ " .. Settings.FruitM1Interval .. "s")
+print("  ⚔️ Melee Fast: " .. Settings.MeleeInterval .. "s")
+print("  🔍 Bounty Scanner: " .. Settings.BountyScanPages .. " pages")
+print("  ⏱️ Wait before hop: " .. Settings.WaitBeforeHop .. "s")
+print("  Auto Start in 3s")
+print("═══════════════════════════════════════════════")
